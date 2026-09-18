@@ -460,6 +460,12 @@ module ActiveRecord
         options[:strict_loading]
       end
 
+      # Whether a `limit` or `offset` in the scope picks the records of each
+      # owner of its own, rather than of the owners as a batch.
+      def limits_per_record?
+        !!options[:limits_per_record]
+      end
+
       def strict_loading_violation_message(owner)
         message = +"`#{owner}` is marked for strict_loading."
         message << " The #{polymorphic? ? "polymorphic association" : "#{klass} association"}"
