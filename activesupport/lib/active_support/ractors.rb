@@ -41,16 +41,17 @@ module ActiveSupport
         end
       end
 
-      # Attempt to make a lambda shareable, bound to `receiver` as its `self`.
+      # Attempt to make a lambda shareable. The optional `self:` value is forwarded
+      # as the lambda's receiver.
       # If successful, a shareable lambda is returned. If a Ractor::IsolationError
       # is raised, the outcome will depend on the user's application configuration:
       #
       # :raise - The error is raised
       # :warn  - A deprecation warning is triggered and the original unshareable lambda is returned.
-      def try_shareable_lambda(receiver, &block)
+      def try_shareable_lambda(**, &block)
         return block unless unshareable_proc_action
 
-        shareable_lambda(self: receiver, &block)
+        shareable_lambda(**, &block)
       rescue Ractor::IsolationError
         case unshareable_proc_action
         when :raise

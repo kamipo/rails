@@ -297,7 +297,7 @@ module ActiveSupport
             begin
               user_conditions = conditions_lambdas
               user_callback = CallTemplate.build(@filter, self)
-              lambda = Ractors.try_shareable_lambda(user_callback, &user_callback.make_lambda)
+              lambda = Ractors.try_shareable_lambda(self: user_callback, &user_callback.make_lambda)
 
               case kind
               when :before
