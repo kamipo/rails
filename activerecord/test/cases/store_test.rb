@@ -433,4 +433,93 @@ class StoreTest < ActiveRecord::TestCase
       user.color = "blue"
     end
   end
+
+  test "reading a store accessor on a frozen record" do
+    user = Admin::User.find(@john.id).freeze
+
+    assert_equal "black", user.color
+    assert_equal "black", user.color
+  end
+
+  test "query predicate for accessors" do
+    assert_predicate @john, :color?
+    assert_not_predicate @john, :homepage?
+  end
+
+  test "before type cast and for database for accessors" do
+    assert_equal "black", @john.color_before_type_cast
+    assert_equal "black", @john.color_for_database
+  end
+
+  test "came_from_user? for accessors" do
+    assert_not @john.color_came_from_user?
+
+    @john.color = "red"
+    assert_predicate @john, :color_came_from_user?
+  end
+
+  test "changes to be saved for accessors" do
+    assert_not @john.will_save_change_to_color?
+    assert_nil @john.color_change_to_be_saved
+    assert_equal "black", @john.color_in_database
+
+    @john.color = "red"
+
+    assert_predicate @john, :will_save_change_to_color?
+    assert_equal ["black", "red"], @john.color_change_to_be_saved
+    assert_equal "black", @john.color_in_database
+  end
+
+  test "previous changes for accessors" do
+    @john.color = "red"
+    @john.save!
+
+    assert_predicate @john, :color_previously_changed?
+    assert_equal ["black", "red"], @john.color_previous_change
+    assert_equal "black", @john.color_previously_was
+  end
+
+  test "restoring an accessor" do
+    @john.color = "red"
+    @john.restore_color!
+
+    assert_equal "black", @john.color
+    assert_not_predicate @john, :color_changed?
+    assert_not_predicate @john, :settings_changed?
+  end
+
+  test "_will_change! on an accessor does not mark the store as changed" do
+    # An accessor has no column of its own, so forcing a change on it is not
+    # something the store, and therefore the save, can see.
+    @john.color_will_change!
+    assert_not_predicate @john, :settings_changed?
+    assert_empty @john.changed
+
+    @john.settings_will_change!
+    assert_predicate @john, :settings_changed?
+  end
+
+  test "store accessors are readable through becomes" do
+    became = @john.becomes(Class.new(Admin::User))
+
+    assert_equal "black", became.color
+    assert_equal "Quinn", became.parent_name
+  end
+
+  test "store accessors declared by the class being become are readable" do
+    @john.settings["nickname"] = "Johnny"
+
+    became = @john.becomes(Class.new(Admin::User) { store_accessor :settings, :nickname })
+
+    assert_equal "Johnny", became.nickname
+  end
+
+  test "writing a store accessor through becomes affects both instances" do
+    became = @john.becomes(Class.new(Admin::User))
+    became.color = "blue"
+
+    assert_equal "blue", became.color
+    assert_equal "blue", @john.color
+    assert_equal "blue", @john.settings["color"]
+  end
 end

@@ -1,3 +1,29 @@
+*   `store_accessor` no longer drifts from standard attribute methods.
+
+    `store_accessor` hand-rolled its own subset of Dirty methods
+    (`_changed?`, `_change`, `_was`, `saved_change_to_*?`,
+    `saved_change_to_*`, `_before_last_save`) when it was added. Later
+    additions to standard attribute methods (`_previous_change`,
+    `_change_to_be_saved`, etc.) were never propagated, so the two sets
+    diverged over time.
+
+    Store-accessor keys now share the standard attribute method
+    generation path and can no longer fall behind. The additions:
+
+    * `?` predicate (via `ActiveRecord::AttributeMethods::Query`)
+    * `_previously_changed?`, `_previous_change`, `_previously_was`,
+      `restore_*!` (via `ActiveModel::Dirty`)
+    * `_before_type_cast`, `_for_database`, `_came_from_user?` (via
+      `ActiveRecord::AttributeMethods::BeforeTypeCast`)
+    * `will_save_change_to_*?`, `*_change_to_be_saved`, `*_in_database`
+      (via `ActiveRecord::AttributeMethods::Dirty`)
+
+    `key_will_change!` and `clear_key_change` are generated as well, but a
+    key has no column of its own, so neither can affect what is saved. Use
+    `store_will_change!` and `clear_store_change` instead.
+
+    *Ryuta Kamizono*
+
 *   Keep a transaction block in its transaction when a
     `start_transaction.active_record` subscriber runs a statement while a
     reconnect restores the transaction.

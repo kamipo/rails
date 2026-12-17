@@ -151,7 +151,7 @@ module ActiveRecord
               end
             end
 
-            super(attribute_names - attribute_names_with_inherited_methods)
+            super(attribute_names - attribute_names_with_inherited_methods + store_attribute_definitions.keys)
             define_id_value if _has_attribute?("id") && !_has_attribute?("id_value")
           end
 

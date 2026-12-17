@@ -498,10 +498,14 @@ module ActiveRecord
       became = klass.allocate
 
       became.send(:initialize) do |becoming|
-        becoming.instance_variable_set(
-          :@attributes,
-          ActiveModel::ReindexedAttributeSet.new(@attributes, becoming.instance_variable_get(:@attributes))
-        )
+        reindexed = ActiveModel::ReindexedAttributeSet.new(@attributes, becoming.instance_variable_get(:@attributes))
+        # A store accessor has no slot in either set, so it is resolved by the
+        # outer set: built against it, the store column backing the accessor
+        # is found on whichever side holds it.
+        if mod = klass.virtual_attribute_module
+          reindexed = reindexed.extend(mod)
+        end
+        becoming.instance_variable_set(:@attributes, reindexed)
         becoming.instance_variable_set(:@mutations_from_database, @mutations_from_database ||= nil)
         becoming.instance_variable_set(:@new_record, new_record?)
         becoming.instance_variable_set(:@previously_new_record, previously_new_record?)
