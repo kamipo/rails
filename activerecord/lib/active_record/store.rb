@@ -14,11 +14,15 @@ module ActiveRecord
   # of the model. This is very helpful for easily exposing store keys to a form or elsewhere that's
   # already built around just accessing attributes on the model.
   #
-  # Every accessor comes with dirty tracking methods (`key_changed?`, `key_was` and `key_change`) and
-  # methods to access the changes made during the last save (`saved_change_to_key?`, `saved_change_to_key` and
-  # `key_before_last_save`).
+  # Every accessor comes with the same attribute methods any other attribute has: a
+  # query predicate (`key?`), dirty tracking (`key_changed?`, `key_was`, `key_change`,
+  # `restore_key!`), the changes made during the last save (`saved_change_to_key?`,
+  # `saved_change_to_key`, `key_before_last_save`), and the changes about to be saved,
+  # for use in a `before_save` callback (`will_save_change_to_key?`,
+  # `key_change_to_be_saved`, `key_in_database`).
   #
-  # NOTE: There is no `key_will_change!` method for accessors, use `store_will_change!` instead.
+  # NOTE: A key has no column of its own, so `key_will_change!` and `clear_key_change`
+  # cannot affect what is saved. Use `store_will_change!` and `clear_store_change`.
   #
   # Make sure that you declare the database column used for the serialized store as a text, so there's
   # plenty of room.
@@ -108,12 +112,15 @@ module ActiveRecord
       class << self
         attr_accessor :local_stored_attributes
       end
+
+      @local_store_attribute_definitions = {}
     end
 
     module ClassMethods
       def inherited(subclass) # :nodoc:
         super
         subclass.instance_variable_set(:@local_stored_attributes, nil)
+        subclass.instance_variable_set(:@local_store_attribute_definitions, {})
       end
 
       def store(store_attribute, options = {})
@@ -122,7 +129,7 @@ module ActiveRecord
         store_accessor(store_attribute, options[:accessors], **options.slice(:prefix, :suffix)) if options.has_key? :accessors
       end
 
-      def store_accessor(store_attribute, *keys, prefix: nil, suffix: nil)
+      def store_accessor(store_name, *keys, prefix: nil, suffix: nil)
         keys = keys.flatten
 
         accessor_prefix =
@@ -130,7 +137,7 @@ module ActiveRecord
           when String, Symbol
             "#{prefix}_"
           when TrueClass
-            "#{store_attribute}_"
+            "#{store_name}_"
           else
             ""
           end
@@ -139,82 +146,23 @@ module ActiveRecord
           when String, Symbol
             "_#{suffix}"
           when TrueClass
-            "_#{store_attribute}"
+            "_#{store_name}"
           else
             ""
           end
 
-        mod = if const_defined?(:GeneratedStoreMethods, false)
-          const_get(:GeneratedStoreMethods, false)
-        else
-          mod = const_set(:GeneratedStoreMethods, Module.new)
-          include mod
-          mod
+        keys.each do |key|
+          accessor_name = resolve_attribute_name("#{accessor_prefix}#{key}#{accessor_suffix}")
+          add_store_attribute_definition(accessor_name, Definition.new(store_name.to_s, key.to_s))
         end
 
-        mod.module_eval do
-          keys.each do |key|
-            accessor_key = "#{accessor_prefix}#{key}#{accessor_suffix}"
-
-            define_method("#{accessor_key}=") do |value|
-              write_store_attribute(store_attribute, key, value)
-            end
-
-            define_method(accessor_key) do
-              read_store_attribute(store_attribute, key)
-            end
-
-            define_method("#{accessor_key}_changed?") do
-              return false unless attribute_changed?(store_attribute)
-              prev_store, new_store = changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              accessor.get(prev_store, key) != accessor.get(new_store, key)
-            end
-
-            define_method("#{accessor_key}_change") do
-              return unless attribute_changed?(store_attribute)
-              prev_store, new_store = changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              prev_value, new_value = accessor.get(prev_store, key), accessor.get(new_store, key)
-              [prev_value, new_value] unless prev_value == new_value
-            end
-
-            define_method("#{accessor_key}_was") do
-              return read_store_attribute(store_attribute, key) unless attribute_changed?(store_attribute)
-              prev_store, _new_store = changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              accessor.get(prev_store, key)
-            end
-
-            define_method("saved_change_to_#{accessor_key}?") do
-              return false unless saved_change_to_attribute?(store_attribute)
-              prev_store, new_store = saved_changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              accessor.get(prev_store, key) != accessor.get(new_store, key)
-            end
-
-            define_method("saved_change_to_#{accessor_key}") do
-              return unless saved_change_to_attribute?(store_attribute)
-              prev_store, new_store = saved_changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              prev_value, new_value = accessor.get(prev_store, key), accessor.get(new_store, key)
-              [prev_value, new_value] unless prev_value == new_value
-            end
-
-            define_method("#{accessor_key}_before_last_save") do
-              return unless saved_change_to_attribute?(store_attribute)
-              prev_store, _new_store = saved_changes[store_attribute]
-              accessor = store_accessor_for(store_attribute)
-              accessor.get(prev_store, key)
-            end
-          end
-        end
+        reset_default_attributes
 
         # assign new store attribute and create new hash to ensure that each class in the hierarchy
         # has its own hash of stored attributes.
         self.local_stored_attributes ||= {}
-        self.local_stored_attributes[store_attribute] ||= []
-        self.local_stored_attributes[store_attribute] |= keys
+        self.local_stored_attributes[store_name] ||= []
+        self.local_stored_attributes[store_name] |= keys
       end
 
       def stored_attributes
@@ -224,6 +172,320 @@ module ActiveRecord
         end
         parent
       end
+
+      # The store accessors this class and its ancestors declare, keyed by
+      # accessor name.
+      def store_attribute_definitions # :nodoc:
+        @store_attribute_definitions ||= ActiveSupport::Ractors.make_shareable(apply_store_attribute_definitions)
+      end
+
+      # Wraps +set+ for this model, or hands it back unchanged when the model
+      # declares no store accessors.
+      def wrap_attribute_set(set) # :nodoc:
+        definitions = store_attribute_definitions
+        definitions.empty? ? set : AttributeSet.new(set, definitions)
+      end
+
+      def apply_store_attribute_definitions(collected = {}) # :nodoc:
+        if superclass.respond_to?(:apply_store_attribute_definitions, true)
+          superclass.send(:apply_store_attribute_definitions, collected)
+        end
+
+        collected.merge!(@local_store_attribute_definitions)
+      end
+
+      def make_store_attribute_definitions_shareable # :nodoc:
+        if superclass.respond_to?(:make_store_attribute_definitions_shareable, true)
+          superclass.send(:make_store_attribute_definitions_shareable)
+        end
+
+        @local_store_attribute_definitions = ActiveSupport::Ractors.try_make_shareable(@local_store_attribute_definitions)
+        store_attribute_definitions
+      end
+
+      private
+        def add_store_attribute_definition(name, definition)
+          @local_store_attribute_definitions = { **@local_store_attribute_definitions, name => definition }
+        end
+
+        def reset_default_attributes!
+          super
+          @store_attribute_definitions = nil
+        end
+    end
+
+    # Wraps the attribute set of a model that declares store accessors. An
+    # accessor has no slot of its own, so it is synthesized here on lookup
+    # from the store column backing it; every other name is handed to the
+    # wrapped set.
+    class AttributeSet # :nodoc:
+      # Everything the wrapped set answers that this class does not intercept.
+      # A name missing from here raises NoMethodError instead of reaching the
+      # set, so it fails loudly rather than skipping the store accessors.
+      delegate :accessed, :cast_types, :each_value, :except, :fetch,
+               :fetch_value_at, :fetch_value_at!, :include?, :indexes, :key?,
+               :keys, :name_at, :read_only?, :reset, :to_h, :to_hash, :values,
+               :values_before_type_cast, :values_for_database, :==,
+               to: :@set
+
+      def initialize(set, definitions)
+        @set = set
+        @definitions = definitions
+      end
+
+      def [](name)
+        virtual_attribute(name) || @set[name]
+      end
+
+      def []=(name, attribute)
+        # A store accessor is synthesized on lookup and has no slot of its
+        # own, so there is nothing to store.
+        return attribute if @definitions.key?(name)
+
+        @set[name] = attribute
+      end
+
+      def fetch_value(name, &block)
+        if virtual = virtual_attribute(name)
+          virtual.value(&block)
+        else
+          @set.fetch_value(name, &block)
+        end
+      end
+
+      def fetch_value!(name)
+        if virtual = virtual_attribute(name)
+          virtual.value!
+        else
+          @set.fetch_value!(name)
+        end
+      end
+
+      def write_from_database(name, value)
+        if virtual = virtual_attribute(name)
+          virtual.with_value_from_database(value)
+        else
+          @set.write_from_database(name, value)
+        end
+      end
+
+      def write_from_user(name, value)
+        if virtual = virtual_attribute(name)
+          raise FrozenError, "can't modify frozen attributes" if frozen?
+          virtual.with_value_from_user(value)
+          value
+        else
+          @set.write_from_user(name, value)
+        end
+      end
+
+      def write_cast_value(name, value)
+        if virtual = virtual_attribute(name)
+          virtual.with_cast_value(value)
+        else
+          @set.write_cast_value(name, value)
+        end
+      end
+
+      # Every derivation returns the set itself, so the copy is wrapped again.
+      def deep_dup
+        self.class.new(@set.deep_dup, @definitions)
+      end
+
+      def map(&block)
+        self.class.new(@set.map(&block), @definitions)
+      end
+
+      def read_only
+        self.class.new(@set.read_only, @definitions).freeze
+      end
+
+      def writable
+        self.class.new(@set.writable, @definitions)
+      end
+
+      def freeze
+        @set.freeze
+        super
+      end
+
+      private
+        def virtual_attribute(name)
+          @definitions[name]&.build_attribute(name, self)
+        end
+    end
+
+    # Wraps the sets an +AttributeSet::Builder+ makes, which are built from
+    # scratch rather than derived from a set that is already wrapped. Every
+    # factory the builder has needs one here: one left out hands back a bare
+    # set, on which the accessors silently stop resolving.
+    class WrappingBuilder # :nodoc:
+      delegate_missing_to :@builder
+
+      def initialize(builder, definitions)
+        @builder = builder
+        @definitions = definitions
+      end
+
+      def build_from_database(values = {}, additional_types = {})
+        wrap(@builder.build_from_database(values, additional_types))
+      end
+
+      def build_from_indexed_row(values)
+        wrap(@builder.build_from_indexed_row(values))
+      end
+
+      def build_from_row(row, indexes)
+        wrap(@builder.build_from_row(row, indexes))
+      end
+
+      def build_from_initialize
+        wrap(@builder.build_from_initialize)
+      end
+
+      def relayout_attributes(attribute_set)
+        wrap(@builder.relayout_attributes(attribute_set))
+      end
+
+      private
+        def wrap(set)
+          AttributeSet.new(set, @definitions)
+        end
+    end
+
+    # Describes how a store accessor maps into the store column backing it.
+    Definition = Data.define(:backed_by, :key) do # :nodoc:
+      def build_attribute(name, attribute_set)
+        Attribute.new(name, self, attribute_set)
+      end
+
+      def read(store)
+        return nil if store.nil?
+        if store.key?(key)
+          store[key]
+        elsif store.key?(key.to_sym)
+          store[key.to_sym]
+        end
+      end
+
+      def write(store, value)
+        store ||= {}
+        return store if read(store) == value
+        new_store = store.dup
+        new_store[key] = value
+        new_store
+      end
+
+      def validate!(parent)
+        return if parent.type.respond_to?(:accessor)
+        raise ConfigurationError, "the column '#{backed_by}' has not been configured as a store. Please make sure the column is declared serializable via 'ActiveRecord.store' or, if your database supports it, use a structured column type like hstore or json."
+      end
+    end
+
+    # Virtual attribute synthesized on lookup from a `Definition`; delegates
+    # reads and writes to the store column backing it.
+    class Attribute < ActiveModel::Attribute # :nodoc:
+      def initialize(name, definition, attribute_set)
+        @definition = definition
+        @attribute_set = attribute_set
+        super(name, nil, ActiveModel::Type.default_value)
+      end
+
+      def value(&)
+        definition.validate!(parent)
+        definition.read(parent_value)
+      end
+
+      # Always reads through to the store column, so there is no
+      # uninitialized state to raise for, and nothing to memoize.
+      def value!
+        value
+      end
+
+      def value_before_type_cast
+        definition.read(parent_value)
+      end
+
+      def original_value
+        definition.read(parent_original_value)
+      end
+
+      def value_for_database
+        type.serialize(value)
+      end
+
+      def changed?
+        return false unless parent.changed?
+        definition.read(parent_original_value) != definition.read(parent_value)
+      end
+
+      def changed_in_place?
+        false
+      end
+
+      def initialized?
+        true
+      end
+
+      def has_been_read?
+        true
+      end
+
+      def came_from_user?
+        parent.came_from_user?
+      end
+
+      def type_cast(value)
+        type.cast(value)
+      end
+
+      def with_value_from_user(value)
+        definition.validate!(parent)
+        new_parent = definition.write(parent_value, value)
+        attribute_set.write_from_user(definition.backed_by, new_parent)
+        self
+      end
+
+      def with_value_from_database(_value)
+        self
+      end
+
+      def with_cast_value(_value)
+        self
+      end
+
+      def with_type(_type)
+        self
+      end
+
+      def forgetting_assignment
+        self
+      end
+
+      def ==(other)
+        other.is_a?(Store::Attribute) && name == other.name && definition == other.definition
+      end
+      alias eql? ==
+
+      def hash
+        [self.class, name, definition].hash
+      end
+
+      protected
+        attr_reader :definition, :attribute_set
+
+      private
+        def parent
+          attribute_set[definition.backed_by]
+        end
+
+        def parent_value
+          parent.value
+        end
+
+        def parent_original_value
+          parent.original_value
+        end
     end
 
     private

@@ -500,7 +500,12 @@ module ActiveRecord
       became.send(:initialize) do |becoming|
         becoming.instance_variable_set(
           :@attributes,
-          ActiveModel::ReindexedAttributeSet.new(@attributes, becoming.instance_variable_get(:@attributes))
+          # A store accessor has no slot in either set, so it is resolved by the
+          # outer wrapper: built against it, the store column backing the
+          # accessor is found on whichever side holds it.
+          klass.wrap_attribute_set(
+            ActiveModel::ReindexedAttributeSet.new(@attributes, becoming.instance_variable_get(:@attributes))
+          )
         )
         becoming.instance_variable_set(:@mutations_from_database, @mutations_from_database ||= nil)
         becoming.instance_variable_set(:@new_record, new_record?)
